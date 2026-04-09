@@ -161,7 +161,7 @@ const registerCommands = async () => {
   const rest = new REST({ version: "10" }).setToken(BOT_TOKEN);
   try {
     console.log("[Bot] Registering slash commands...");
-    await rest.put(Routes.applicationGuildCommands(client.user.id, GUILD_ID), {
+    await rest.put(Routes.applicationCommands(client.user.id), {
       body: commands.map((c) => c.toJSON()),
     });
     console.log("[Bot] Slash commands registered OK");
