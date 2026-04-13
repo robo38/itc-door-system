@@ -1,6 +1,6 @@
 // ============================================================
 // SERVER.JS — Express API
-// ESP32 talks to this. This talks to Discord via bot.js.
+// ESP32 talks here. This talks to Discord via bot.js.
 // ============================================================
 require("dotenv").config();
 const express = require("express");
@@ -20,13 +20,13 @@ const {
   getPendingMembers,
 } = require("./database");
 
-const app = express();
+const app  = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
-
-// ── Simple API key check (ESP32 sends this as header) ────────
+const PORT    = process.env.PORT    || 3000;
 const API_KEY = process.env.API_KEY || "changeme123";
+
+// ── API key middleware ────────────────────────────────────────
 const checkKey = (req, res, next) => {
   if (req.headers["x-api-key"] !== API_KEY) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -36,135 +36,78 @@ const checkKey = (req, res, next) => {
 
 // ════════════════════════════════════════════════════════════
 // POST /discord/check
-// ESP32 sends a scan event. We look up the member in SQLite,
-// decide access, log it, and notify Discord.
-// Body: { uid: "0012345678", name?: "...", result: "GRANTED_LEADER" }
+// ESP32 reports a known-member scan result (post-decision).
+// Body: { uid, name?, result }
 // ════════════════════════════════════════════════════════════
 app.post("/discord/check", checkKey, async (req, res) => {
   const { uid, name, result } = req.body;
+  if (!uid || !result) return res.status(400).json({ error: "uid and result required" });
 
-  if (!uid || !result) {
-    return res.status(400).json({ error: "uid and result required" });
-  }
-
-  const resolvedName = name || "Unknown";
-
-  // Log to DB
+  const resolvedName = name || getMember(uid)?.name || "Unknown";
   logScan(uid, resolvedName, result);
-
-  // Notify Discord (fire and forget — don't block ESP32)
-  notifyDiscord({ uid, name: resolvedName, result }).catch((e) =>
+  notifyDiscord({ uid, name: resolvedName, result }).catch(e =>
     console.error("[Discord notify error]", e.message)
   );
-
   res.json({ ok: true });
 });
 
 // ════════════════════════════════════════════════════════════
 // POST /discord/check/scan
-// Called when an UNKNOWN card is scanned.
-// Posts a Discord message with Grant / Ban buttons.
-// Body: { uid: "0012345678" }
+// Called on every card scan BEFORE local decision.
+// Known members → return role + day_grant so ESP decides locally.
+// Unknown/pending → notify Discord with buttons every time.
+// Body: { uid }
 // ════════════════════════════════════════════════════════════
 app.post("/discord/check/scan", checkKey, async (req, res) => {
   const { uid } = req.body;
-
   if (!uid) return res.status(400).json({ error: "uid required" });
 
-  // Check if we know this person already
   const member = getMember(uid);
 
-  if (member) {
-    // Already in DB — return their info so ESP32 can decide locally
+  if (member && member.role !== "pending") {
     return res.json({
-      known: true,
-      uid: member.uid,
-      name: member.name,
-      role: member.role,
+      known:     true,
+      uid:       member.uid,
+      name:      member.name,
+      role:      member.role,
       day_grant: isGrantedToday(uid),
     });
   }
 
-  // Truly unknown — add as pending and ask Discord
-  upsertMember(uid, "Unknown", "pending", "esp32-scan");
-  logScan(uid, "Unknown", "NOT_IN_LIST");
+  // Unknown or still pending — alert Discord every time, never auto-save
+  logScan(uid, member?.name || "Unknown", "NOT_IN_LIST");
+  notifyDiscord({ uid, name: member?.name || "Unknown", result: "NOT_IN_LIST", askButtons: true })
+    .catch(e => console.error("[Discord notify error]", e.message));
 
-  notifyDiscord({
-    uid,
-    name: "Unknown",
-    result: "NOT_IN_LIST",
-    askButtons: true, // triggers Grant/Ban/Add buttons in Discord
-  }).catch((e) => console.error("[Discord notify error]", e.message));
-
-  res.json({ known: false, uid, role: "pending" });
+  res.json({ known: false, uid, role: "unknown" });
 });
 
 // ════════════════════════════════════════════════════════════
 // GET /discord/check/commands
-// ESP32 polls this every 5 seconds.
-// Returns pending commands that haven't been acked yet.
+// ESP32 polls every UPDATE_INTERVAL ms for pending commands.
 // ════════════════════════════════════════════════════════════
 app.get("/discord/check/commands", checkKey, (req, res) => {
-  const commands = getPendingCommands();
-  res.json({ commands });
+  res.json({ commands: getPendingCommands() });
 });
 
 // ════════════════════════════════════════════════════════════
 // POST /discord/check/ack
-// ESP32 confirms it received + executed a command.
-// Body: { id: "cmd_xxx", ok: true }
+// ESP32 confirms command receipt.
+// Body: { id, ok }
 // ════════════════════════════════════════════════════════════
 app.post("/discord/check/ack", checkKey, (req, res) => {
   const { id, ok } = req.body;
   if (!id) return res.status(400).json({ error: "id required" });
   ackCommand(id);
-  console.log(`[ACK] Command ${id} acknowledged (ok=${ok})`);
+  console.log(`[ACK] ${id} ok=${ok}`);
   res.json({ ok: true });
 });
 
 // ════════════════════════════════════════════════════════════
 // POST /discord/check/status-reply
-// ESP32 sends its status info, we forward to Discord
 // ════════════════════════════════════════════════════════════
 app.post("/discord/check/status-reply", checkKey, async (req, res) => {
-  const data = req.body;
-  notifyDiscord({ result: "STATUS_REPLY", statusData: data }).catch(console.error);
-  res.json({ ok: true });
-});
-
-// ════════════════════════════════════════════════════════════
-// POST /discord/check/list-reply
-// ════════════════════════════════════════════════════════════
-app.post("/discord/check/list-reply", checkKey, async (req, res) => {
-  const { members } = req.body;
-  notifyDiscord({ result: "LIST_REPLY", members }).catch(console.error);
-  res.json({ ok: true });
-});
-
-// ════════════════════════════════════════════════════════════
-// POST /discord/check/pending-reply
-// ════════════════════════════════════════════════════════════
-app.post("/discord/check/pending-reply", checkKey, async (req, res) => {
-  const { pending } = req.body;
-  notifyDiscord({ result: "PENDING_REPLY", pending }).catch(console.error);
-  res.json({ ok: true });
-});
-
-// ════════════════════════════════════════════════════════════
-// POST /discord/check/log-reply
-// ════════════════════════════════════════════════════════════
-app.post("/discord/check/log-reply", checkKey, async (req, res) => {
-  const { log } = req.body;
-  notifyDiscord({ result: "LOG_REPLY", log }).catch(console.error);
-  res.json({ ok: true });
-});
-
-// ════════════════════════════════════════════════════════════
-// POST /discord/check/report-reply
-// ════════════════════════════════════════════════════════════
-app.post("/discord/check/report-reply", checkKey, async (req, res) => {
-  const data = req.body;
-  notifyDiscord({ result: "REPORT_REPLY", reportData: data }).catch(console.error);
+  notifyDiscord({ result: "STATUS_REPLY", statusData: req.body }).catch(console.error);
   res.json({ ok: true });
 });
 
